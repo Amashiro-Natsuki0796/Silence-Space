@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <title>VT220 · Github@VT220</title>
+    <!-- Paint the viewport dark before anything else, so even a millisecond of
+         unstyled content is the right colour. -->
+    <style>
+      html { background: #070503; }
+    </style>
+    <!--
+      Blocking stylesheet, deliberately in <head>.
+      It used to be imported from main.ts, which meant the browser had to fetch
+      and execute JavaScript before ANY style applied — so the first paint was
+      raw, unstyled HTML (the veil's label text sitting on a black page). A
+      render-blocking <link> guarantees the very first paint is already correct
+      and fully styled.
+    -->
+    <link rel="stylesheet" href="/src/styles/main.css" />
+  </head>
+  <body>
+    <div id="stage" aria-label="Minecraft sunset scene with a VT220 terminal">
+      <!-- The artwork image and the WebGL overlay live in ONE wrapper so that
+           zoom/pan applies a single transform to both. If they were transformed
+           separately the live terminal would slide off the painted CRT glass. -->
+      <div id="scene-artwork">
+        <img id="scene-background" alt="Minecraft sunset window scene" draggable="false" />
+        <canvas id="scene-webgl" aria-hidden="true"></canvas>
+      </div>
+      <!-- Gesture layer: wheel/drag for zoom & pan, and the sunflower's
+           fullscreen hit area. -->
+      <div id="interaction-layer" aria-hidden="true"></div>
+      <div id="fullscreen-hint" class="fullscreen-hint" role="status">
+        <span class="fullscreen-hint__icon" aria-hidden="true">☀</span>
+        <span data-fullscreen-hint-text>Click the sunflower for fullscreen</span>
+      </div>
+      <div id="terminal-hint" class="terminal-hint" aria-hidden="true">
+        <span class="terminal-hint__dot"></span>
+        <span class="terminal-hint__text">Click the CRT to power on</span>
+      </div>
+      <div id="rotate-overlay" class="rotate-overlay" aria-hidden="true">
+        <div class="rotate-overlay__device"></div>
+        <p>请横屏使用<span>以获得完整场景体验</span></p>
+      </div>
+      <!-- Loading veil: a frosted-glass sheet over the scene.
+           It blurs a COPY of the artwork underneath (not a flat colour), so the
+           page opens on a soft frosted impression of the sunset which then
+           dissolves into the sharp scene. Removed from the DOM once done. -->
+      <div id="loading-veil" class="loading-veil" aria-hidden="true" data-shown-at="">
+        <!-- A blurred COPY of the artwork. Using a real blurred image rather
+             than `backdrop-filter` keeps the frosted look in every renderer
+             (including software WebGL, where backdrop-filter is a no-op). -->
+        <div class="loading-veil__photo" data-loading-photo></div>
+        <div class="loading-veil__frost"></div>
+        <div class="loading-veil__glow"></div>
+        <div class="loading-veil__label">
+          <span class="loading-veil__title">VT220</span>
+          <span class="loading-veil__bar"><i></i></span>
+          <span class="loading-veil__hint">LOADING SUNSET…</span>
+        </div>
+      </div>
+      <noscript><p class="noscript">This project requires JavaScript and WebGL.</p></noscript>
+    </div>
+    <script>
+      // Stamp when the veil became visible so main.ts can honour a minimum dwell
+      // even if the scene mounts in a few milliseconds.
+      (function () {
+        var veil = document.getElementById('loading-veil');
+        if (veil) veil.dataset.shownAt = String(performance.now());
+      })();
+    </script>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

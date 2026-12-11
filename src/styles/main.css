@@ -1,0 +1,649 @@
+/**
+ * Page shell.
+ *
+ * Layout contract:
+ *  - #stage covers the viewport with a flat backdrop colour (the letterbox colour).
+ *  - #scene-background is the ORIGINAL user scene image, positioned and sized by
+ *    BackgroundManager so that the image keeps its native aspect ratio (contain fit).
+ *  - #scene-webgl is a transparent WebGL canvas that is positioned on top of the
+ *    background image rectangle with *exactly* the same size, so that one WebGL
+ *    pixel column always corresponds to one background-image pixel column.
+ *
+ * The background image is never filtered, tinted, cropped or transformed beyond the
+ * uniform contain-fit scale applied by BackgroundManager.
+ */
+
+:root {
+  --backdrop-color: #070503;
+  --ui-font: 'VT323', 'SFMono-Regular', 'Menlo', 'Consolas', monospace;
+  --amber: #ffb52e;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--backdrop-color);
+  color: var(--amber);
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+}
+
+#stage {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--backdrop-color);
+  overflow: hidden;
+  /*
+   * Touch gestures are handled by ViewportController, not the browser.
+   *
+   * The two-finger pinch zooms the SCENE (the CRT and the artwork together,
+   * exactly like the desktop wheel), which is what "zoom in on the terminal"
+   * actually means here. Letting the browser also pinch-zoom the page would
+   * fight that: the result is two competing zooms, or no visible zoom at all.
+   * So native gestures are disabled and the app owns them.
+   */
+  touch-action: none;
+}
+
+/*
+ * Artwork wrapper: holds the <img> and the WebGL canvas so one transform
+ * (zoom/pan) moves both together, keeping the live terminal locked to the
+ * painted glass. `transform-origin: center` is what ViewportController assumes.
+ */
+/*
+ * Fullscreen sizing.
+ *
+ * Both platforms fullscreen `<html>`, so the document element fills the screen and
+ * `#stage` (already `position: fixed; inset: 0`) fills the document element for
+ * free. Nothing else is needed — in particular NO explicit `100vw/100dvh` on
+ * `#stage`: that fought the UA's own fullscreen sizing and produced letterboxing on
+ * desktop, and on mobile it could disagree with the viewport the canvas used.
+ */
+/*
+ * Immersive mode (the app's own "fullscreen").
+ *
+ * Implemented purely with CSS — see FullscreenController for why the native
+ * Fullscreen API was abandoned. The stage already fills the viewport, so this only
+ * has to hide the browser-chrome-adjacent UI and kill the letterbox background.
+ */
+html.is-immersive,
+html.is-immersive body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: #000;
+}
+
+/* No UI chrome while the scene fills the screen. */
+html.is-immersive .terminal-hint,
+html.is-immersive .fullscreen-hint,
+html.is-immersive .loading-veil {
+  display: none !important;
+}
+
+html.is-fullscreen,
+html.is-fullscreen body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+#scene-artwork {
+  position: absolute;
+  inset: 0;
+  transform-origin: center center;
+  /*
+   * `will-change` is NEVER set here — not permanently, not conditionally.
+   *
+   * Any hint that promotes this wrapper to its own compositor layer makes the
+   * WebGL canvas inside it vulnerable: mobile browsers rebuild the layer tree when
+   * entering fullscreen, and a promoted layer comes back blank. That is precisely
+   * the "artwork renders, CRT glass black" bug. `transform` alone does not force a
+   * layer, so zooming still works without the hint.
+   */
+  pointer-events: none;
+}
+
+#scene-background {
+  position: absolute;
+  display: block;
+  /* Geometry is written by BackgroundManager; these are only sane fallbacks. */
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: center center;
+  user-select: none;
+  -webkit-user-drag: none;
+  pointer-events: none;
+  image-rendering: auto;
+}
+
+/*
+ * DOM-rendered terminal screen.
+ *
+ * The terminal canvas used to be a WebGL texture. WebGL compositing on mobile broke
+ * in a way that could not be diagnosed (layout/buffer/texture/context all measured
+ * correct, glass still empty in fullscreen), while the plain <img> artwork never
+ * had a problem. The screen is therefore a DOM element too — see DomScreen.ts for
+ * how the perspective pose is reproduced with a CSS matrix3d homography.
+ *
+ * `transform-origin: 0 0` is essential: the homography maps the canvas's own box
+ * (top-left origin) onto the projected quad, so the transform must not be centred.
+ */
+.dom-screen {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  /*
+   * No `will-change: transform` here (deliberately).
+   *
+   * It promotes the element to its own compositor layer, which on mobile is exactly
+   * the kind of promotion that comes back blank after a fullscreen layer rebuild.
+   * The transform is static between layouts, so the hint buys nothing.
+   */
+  pointer-events: none;
+  /* Contain the canvas so its antialiased edge cannot bleed outside the quad. */
+  overflow: hidden;
+}
+
+.dom-screen__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: auto;
+}
+
+/* Opaque plate covering the artwork's own painted screen while powered off. */
+.dom-screen__blackout {
+  position: absolute;
+  inset: 0;
+  background: #000;
+}
+
+#scene-webgl {
+  position: absolute;
+  display: block;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  outline: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* Loading veil: frosted glass that dissolves into the sharp scene      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Why a frosted sheet rather than a spinner
+ * ─────────────────────────────────────────
+ * The artwork is the star of the page, but showing it instantly and sharply
+ * makes the opening feel abrupt (and reveals the CRT before it is powered). A
+ * frosted-glass sheet over the real artwork gives a soft, warm impression of the
+ * sunset that then resolves — the page "focuses" like a camera, which suits a
+ * photographic scene.
+ *
+ * Implementation notes:
+ *  • `backdrop-filter: blur()` blurs the ACTUAL scene beneath, so the effect is
+ *    a true frosted panel, not a static colour. The artwork is already decoded
+ *    and painted by the time this is visible, which is what makes it work.
+ *  • A very slight `scale` on the blurred layer hides the transparent edge that
+ *    backdrop-filter can leave at the borders.
+ *  • Everything animates out on `.is-dismissed`; main.ts removes the element
+ *    after the transition so it can never intercept or tint a later screenshot.
+ */
+
+.loading-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  /* The warm base tint of the glass: kept dark so the amber label reads. */
+  background: radial-gradient(
+    circle at 50% 42%,
+    rgba(24, 14, 6, 0.42) 0%,
+    rgba(10, 7, 3, 0.72) 55%,
+    rgba(4, 3, 2, 0.9) 100%
+  );
+  opacity: 1;
+  transition: opacity 2600ms cubic-bezier(0.33, 0, 0.24, 1);
+  pointer-events: none;
+  will-change: opacity;
+}
+
+/*
+ * Blurred copy of the artwork.
+ *
+ * This is the actual frosted-glass effect. `backdrop-filter` would be simpler but
+ * silently does nothing in software-rendered / headless WebGL (and in some older
+ * browsers), which left the veil looking like a plain dark sheet. Blurring a real
+ * copy of the image works everywhere and costs one extra decoded image.
+ *
+ * `scale(1.12)` hides the soft transparent edge that a large blur leaves behind.
+ *
+ * The image is referenced HERE rather than assigned from JS so the frosted look
+ * exists on the very first paint. Vite rewrites this relative URL (and hashes it
+ * in the build), so it stays correct in production too.
+ */
+.loading-veil__photo {
+  position: absolute;
+  inset: 0;
+  background-image: url('../assets/background.jpg');
+  background-repeat: no-repeat;
+  background-position: center center;
+  background-size: cover;
+  filter: blur(30px) saturate(0.85) brightness(0.82);
+  transform: scale(1.12);
+  /* Animate the blur itself so the scene appears to "focus in". */
+  transition:
+    filter 2600ms cubic-bezier(0.33, 0, 0.24, 1),
+    opacity 2600ms cubic-bezier(0.33, 0, 0.24, 1);
+}
+
+/* Warm wash that sits over the blurred photo, darkening it enough for the
+   amber label to read while keeping the sunset's colour. Uniform on purpose: a
+   localised dark patch behind the label showed up as a visible ellipse. */
+.loading-veil__frost {
+  position: absolute;
+  inset: 0;
+  background: rgba(10, 7, 3, 0.34);
+}
+
+/* Soft amber bloom, centred slightly above middle like the sunset itself. */
+.loading-veil__glow {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    ellipse 60% 45% at 52% 40%,
+    rgba(255, 181, 46, 0.16) 0%,
+    rgba(255, 181, 46, 0.05) 45%,
+    transparent 72%
+  );
+}
+
+/* Centred label block. */
+.loading-veil__label {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  padding: 0 24px;
+  text-align: center;
+}
+
+.loading-veil__title {
+  font-family: var(--ui-font);
+  font-size: clamp(28px, 4.2vw, 44px);
+  letter-spacing: 0.42em;
+  /* Pull the tracking back on the right edge so the word looks centred. */
+  text-indent: 0.42em;
+  color: #ffcf7a;
+  text-shadow: 0 0 22px rgba(255, 181, 46, 0.45);
+}
+
+/* Indeterminate progress bar: a thin amber sweep. */
+.loading-veil__bar {
+  position: relative;
+  display: block;
+  width: clamp(120px, 16vw, 190px);
+  height: 1px;
+  overflow: hidden;
+  background: rgba(255, 181, 46, 0.18);
+}
+
+.loading-veil__bar > i {
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 181, 46, 0.95) 50%,
+    transparent 100%
+  );
+  animation: loading-sweep 1150ms cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+@keyframes loading-sweep {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+.loading-veil__hint {
+  font-family: var(--ui-font);
+  font-size: 13px;
+  letter-spacing: 0.26em;
+  /* ONLY the colour changed: #9c7438 was too dark to read on the frosted
+     sunset. Size, weight and tracking are untouched. Kept as light as the amber
+     palette allows so the contrast clears the 4.5:1 AA threshold. */
+  color: #fff3d6;
+}
+
+/* Dismiss: the glass clears and the label lifts slightly as it fades. */
+.loading-veil.is-hidden {
+  opacity: 0;
+}
+
+.loading-veil.is-hidden .loading-veil__label {
+  transform: translateY(-6px);
+  transition: transform 2600ms cubic-bezier(0.33, 0, 0.24, 1);
+}
+
+.loading-veil.is-hidden .loading-veil__photo {
+  /* Blur out to zero as the sheet fades: the scene visibly "focuses in". */
+  filter: blur(0px) saturate(1) brightness(1);
+  opacity: 0;
+}
+
+.loading-veil.is-hidden .loading-veil__frost {
+  background: transparent;
+  transition: background 2600ms cubic-bezier(0.33, 0, 0.24, 1);
+}
+
+/* Respect reduced-motion: no sweep, a plain fade. */
+@media (prefers-reduced-motion: reduce) {
+  .loading-veil__bar > i {
+    animation: none;
+    width: 100%;
+    opacity: 0.5;
+  }
+  .loading-veil.is-hidden .loading-veil__label {
+    transform: none;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Fullscreen interaction layer + sunflower hint                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Transparent layer above the artwork that receives pointer events for the
+ * sunflower's fullscreen hit area. It sits above the canvas but below the DOM
+ * hints, and cannot block the terminal: the terminal's own hit area is the
+ * canvas, and this layer's handler only reacts inside the flower's ellipse
+ * (see FullscreenController.isOverSunflower).
+ */
+#interaction-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: transparent;
+}
+
+/* Subtle affordance: the flower brightens slightly while hovered. */
+html.is-sunflower-hover #stage {
+  /* Pure CSS hint; the artwork itself is never modified. */
+  cursor: pointer;
+}
+
+.fullscreen-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 26px;
+  transform: translateX(-50%) translateY(8px);
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 16px;
+  border: 1px solid rgba(255, 181, 46, 0.4);
+  border-radius: 3px;
+  background: rgba(10, 6, 3, 0.82);
+  color: #ffb52e;
+  font-family: var(--ui-font);
+  font-size: 15px;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 340ms ease, transform 340ms ease;
+}
+
+.fullscreen-hint.is-visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+.fullscreen-hint__icon {
+  font-size: 17px;
+  line-height: 1;
+  animation: hint-sun-glow 2.4s ease-in-out infinite;
+}
+
+@keyframes hint-sun-glow {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Hide the fullscreen hint for automated captures. */
+.hide-ui .fullscreen-hint {
+  display: none !important;
+}
+
+/* ------------------------------------------------------------------ */
+/* Terminal activation hint                                            */
+/* ------------------------------------------------------------------ */
+
+.terminal-hint {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 181, 46, 0.28);
+  background: rgba(10, 6, 3, 0.66);
+  color: rgba(255, 181, 46, 0.86);
+  font-family: var(--ui-font);
+  font-size: 14px;
+  letter-spacing: 0.08em;
+  opacity: 1;
+  transition: opacity 320ms ease;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.terminal-hint__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #7cff5a;
+  box-shadow: 0 0 8px rgba(124, 255, 90, 0.9);
+  animation: hint-blink 1.6s steps(1, end) infinite;
+}
+
+.terminal-hint.is-hidden {
+  opacity: 0;
+}
+
+@keyframes hint-blink {
+  0%,
+  55% {
+    opacity: 1;
+  }
+  56%,
+  100% {
+    opacity: 0.15;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Mobile: force landscape                                             */
+/* ------------------------------------------------------------------ */
+
+.rotate-overlay {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: #070503;
+  color: var(--amber);
+  text-align: center;
+  font-family: var(--ui-font);
+  font-size: 20px;
+  letter-spacing: 0.1em;
+  line-height: 1.6;
+}
+
+/*
+ * Keep the icon and the caption together as one centred block.
+ * `place-items: center` on the container alone would distribute them to the
+ * top and bottom of the screen instead of grouping them.
+ */
+/*
+ * Centre the icon and the caption as ONE block.
+ *
+ * The icon is centred with `left: 50%; margin-left: -23px` rather than a
+ * translate: its keyframe animation also writes `transform`, and an animation
+ * overrides a normal declaration, so a translate-based centring would be lost
+ * while the animation runs.
+ */
+.rotate-overlay__device {
+  position: absolute;
+  top: calc(50% - 96px);
+  left: 50%;
+  margin-left: -23px;
+}
+
+.rotate-overlay p {
+  position: absolute;
+  top: calc(50% + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(86vw, 420px);
+  margin: 0;
+}
+
+.rotate-overlay p {
+  margin: 0;
+}
+
+.rotate-overlay p span {
+  color: rgba(255, 181, 46, 0.6);
+  font-size: 16px;
+  letter-spacing: 0.14em;
+}
+
+.rotate-overlay__device {
+  width: 46px;
+  height: 76px;
+  border: 2px solid rgba(255, 181, 46, 0.7);
+  border-radius: 6px;
+  animation: rotate-hint 2.4s ease-in-out infinite;
+}
+
+@keyframes rotate-hint {
+  0%,
+  25% {
+    transform: rotate(0deg);
+  }
+  60%,
+  100% {
+    transform: rotate(90deg);
+  }
+}
+
+/*
+ * The rotate prompt is driven by the RotateHintController (a touch + orientation
+ * check), not by a media query: a narrow desktop window must not be told to
+ * rotate, and a portrait tablet wider than the old 900px breakpoint still needed
+ * the hint.
+ */
+.rotate-overlay.is-visible {
+  display: grid;
+}
+
+/* On a phone the prompt itself should be comfortable, not cramped. */
+@media (pointer: coarse) {
+  .rotate-overlay {
+    font-size: 19px;
+    padding: 32px;
+  }
+  .rotate-overlay p span {
+    display: block;
+    margin-top: 8px;
+    font-size: 15px;
+  }
+}
+
+.noscript {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  background: #070503;
+  color: var(--amber);
+  font-family: var(--ui-font);
+}
+
+/* When the harness renders an acceptance shot, all DOM chrome is hidden. */
+.hide-ui .terminal-hint,
+.hide-ui .loading-veil {
+  display: none !important;
+}
+
+/* The terminal is focus-driven; suppress the focus ring on the hidden input. */
+/*
+ * Hidden keyboard-capture input.
+ *
+ * It must live INSIDE the viewport: mobile browsers refuse to open the on-screen
+ * keyboard for an element that is off-screen (the old `left: -1000px` made the
+ * keyboard never appear on phones). It is therefore parked over the glass at
+ * ~1px and made transparent, rather than moved away.
+ *
+ * `font-size: 16px` is required to stop iOS Safari from zooming the page when the
+ * field takes focus.
+ */
+.terminal-capture-input {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  opacity: 0;
+  font-size: 16px;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  /* Keep it clickable-through so it never blocks the glass, but stay focusable
+     programmatically (which is how the keyboard is summoned). */
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
